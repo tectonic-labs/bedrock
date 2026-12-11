@@ -48,6 +48,8 @@ pub mod hashing;
 // The module implements deprecated compatibility APIs; downstream uses still warn.
 #[allow(deprecated)]
 pub mod hhd;
+#[cfg(feature = "hpke")]
+pub mod hpke;
 #[cfg(any(
     feature = "frodo",
     feature = "hqc",

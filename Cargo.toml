@@ -32,6 +32,9 @@ frodo = ["dep:frodo-kem-rs", "rand_core_010", "getrandom_v04"]
 hashing = ["blake2", "blake3", "sha2", "sha3", "shake"]
 hhd = ["zeroize", "bip32", "hmac", "sha2", "tiny-bip39", "rand_core", "kgen"]
 hqc = ["dep:hqc-kem", "rand_core_010", "getrandom_v04"]
+# RFC 9180 HPKE with the ML-KEM KEMs, HKDF-SHA-384 and AES-256-GCM. `shake` provides
+# SHAKE256 for `DeriveKeyPair` and `symmetric` the KDF and AEAD.
+hpke = ["ml-kem", "shake", "symmetric"]
 key-agreement = ["dep:p256", "dep:p384", "random", "x25519-dalek", "x25519-dalek/zeroize", "zeroize"]
 kgen = ["fn-dsa-comm", "fn-dsa-kgen", "rand_core", "rand_core/getrandom"]
 mayo = ["dep:pq-mayo", "dep:signature", "rand_core_010", "getrandom_v04"]

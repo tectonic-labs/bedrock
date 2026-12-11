@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An `hpke` feature with RFC 9180 HPKE in base mode, using the ML-KEM KEMs of
+  draft-ietf-hpke-pq: `HpkeCiphersuite` provides `SetupBaseS` and `SetupBaseR`,
+  `Seal` and `Open` with the sequence-number nonce, single-shot `seal` and
+  `open`, and `Export`. `HpkeKem` selects ML-KEM-768 or ML-KEM-1024 and derives
+  key pairs with `derive_key_pair`, as MLS requires. The KDF is HKDF-SHA-384 and
+  the AEAD is AES-256-GCM, with the identifiers of the RFC 9180 and draft
+  registries. PSK and Auth modes are not implemented. The keys are those of the
+  `kem` module. The draft is still a draft: the crate follows
+  `draft-ietf-hpke-pq-05`, which its test vectors and OpenMLS 0.10 check, and
+  a later draft can change the key derivation. Builds for
+  `wasm32-unknown-unknown` with the `wasm` feature.
 - A `wasm` feature for `wasm32-unknown-unknown`, which has no RNG of its own. It enables
   the JavaScript backend of `getrandom`: both the 0.4 copy the crate depends on directly
   and the 0.2 copy that `bip32`, `tiny-bip39` and `tectonic-fn-dsa-sign` bring in, which
