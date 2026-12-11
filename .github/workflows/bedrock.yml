@@ -105,6 +105,7 @@ jobs:
         features:
           - ml-kem
           - ml-kem,xwing
+          - hpke
           - frodo
           - frodo,encp
           - hqc
@@ -191,6 +192,8 @@ jobs:
       # that needs 0.4, which is the case the `wasm` feature has to cover; it also keeps
       # this feature set building, since no other job builds it.
       - run: cargo build --locked --lib --target wasm32-unknown-unknown --no-default-features --features wasm,ml-kem
+  # HPKE reaches getrandom 0.4 through `ml-kem`; it needs no other JavaScript glue.
+  - run: cargo build --locked --lib --target wasm32-unknown-unknown --no-default-features --features hpke,wasm
       # Run that backend for real. wasm-pack installs the wasm-bindgen version the lock
       # file pins and runs the tests in Node, whose global crypto.getRandomValues is the
       # same Web Crypto API a browser provides.
