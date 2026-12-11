@@ -10,8 +10,9 @@
 //!
 //! 1. **The test vectors of draft-ietf-hpke-pq.** The ML-KEM-1024,
 //!    HKDF-SHA-384 and AES-256-GCM vector runs end to end through the public
-//!    API: the derived key pair, the key schedule, every encryption and every
-//!    export. The draft has no ML-KEM-768 vector with this KDF and AEAD, so
+//!    API: the derived key pair, the key schedule and every export. The receiver
+//!    context does not encrypt, so the check that it seals every encryption of
+//!    the vector is a unit test of the `hpke` module. The draft has no ML-KEM-768 vector with this KDF and AEAD, so
 //!    its ML-KEM-768 vector checks the KEM alone (see `data/hpke-pq-README.md`
 //!    and the tests of the `hpke` module).
 //! 2. **OpenMLS 0.10.** Its RustCrypto provider seals and exports with the two
@@ -101,9 +102,7 @@ fn draft_vector_ml_kem_1024_hkdf_sha384_aes_256_gcm() {
         (suite.kem.id(), suite.kdf.id(), suite.aead.id()),
         (vector.kem_id, vector.kdf_id, vector.aead_id)
     );
-    let mut suite_id = b"HPKE".to_vec();
-    suite_id.extend_from_slice(&suite.suite_id());
-    assert_eq!(suite_id, hex_field(&vector.suite_id));
+    assert_eq!(suite.suite_id().as_slice(), hex_field(&vector.suite_id));
 
     let info = hex_field(&vector.info);
     let (pk_r, sk_r) = key_pair(
@@ -114,31 +113,19 @@ fn draft_vector_ml_kem_1024_hkdf_sha384_aes_256_gcm() {
     );
     let enc = hex_field(&vector.enc);
 
-    // The receiver seals every encryption of the vector, in order. A matching
-    // ciphertext shows that the key schedule produced the key and the base
-    // nonce of the vector and that the nonce of the sequence number is right.
+    // The receiver opens every encryption of the vector back and exports the
+    // secrets.
     let mut receiver = suite
         .setup_base_r(&enc, &sk_r, &info)
         .expect("the encapsulated key decapsulates");
     for encryption in &vector.encryptions {
-        let ciphertext = receiver
-            .seal(&hex_field(&encryption.aad), &hex_field(&encryption.pt))
-            .expect("the vector encryption seals");
-        assert_eq!(ciphertext, hex_field(&encryption.ct));
-    }
-
-    // A fresh receiver opens the ciphertexts back and exports the secrets.
-    let mut opener = suite
-        .setup_base_r(&enc, &sk_r, &info)
-        .expect("the encapsulated key decapsulates");
-    for encryption in &vector.encryptions {
-        let plaintext = opener
+        let plaintext = receiver
             .open(&hex_field(&encryption.aad), &hex_field(&encryption.ct))
             .expect("the vector ciphertext opens");
         assert_eq!(plaintext, hex_field(&encryption.pt));
     }
     for export in &vector.exports {
-        let exported = opener
+        let exported = receiver
             .export(&hex_field(&export.exporter_context), export.l)
             .expect("the vector export length is allowed");
         assert_eq!(exported, hex_field(&export.exported_value));
@@ -183,20 +170,15 @@ fn draft_vector_ml_kem_768_kem() {
         &vector.sk_rm,
     );
 
-    // The receiver setup succeeds with the published encapsulated key and the
-    // key pair, and the context seals and opens.
+    // The receiver setup succeeds with the published encapsulated key, the key
+    // pair and the info of the vector: the KEM decapsulated the published key.
     let suite = HpkeCiphersuite {
         kem: HpkeKem::MlKem768,
         ..HpkeCiphersuite::default()
     };
-    let mut context = suite
+    suite
         .setup_base_r(&hex_field(&vector.enc), &sk_r, &hex_field(&vector.info))
         .expect("the encapsulated key decapsulates");
-    let ciphertext = context.seal(b"", b"ml-kem-768").expect("seal");
-    let mut opener = suite
-        .setup_base_r(&hex_field(&vector.enc), &sk_r, &hex_field(&vector.info))
-        .expect("the encapsulated key decapsulates");
-    assert_eq!(opener.open(b"", &ciphertext).expect("open"), b"ml-kem-768");
 }
 
 /// A vector produced by OpenMLS 0.10's RustCrypto provider (`data/
