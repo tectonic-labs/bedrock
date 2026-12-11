@@ -1336,9 +1336,22 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "hqc", feature = "sntrup", feature = "frodo"))]
+    #[cfg(any(
+        feature = "hqc",
+        feature = "sntrup",
+        feature = "frodo",
+        feature = "ml-kem"
+    ))]
     /// The scheme enum survives both serde representations and its wire byte is stable.
     #[rstest]
+    #[cfg_attr(
+        feature = "ml-kem",
+        case::mlkem768(KemScheme::MlKem768, "ML-KEM-768", 2)
+    )]
+    #[cfg_attr(
+        feature = "ml-kem",
+        case::mlkem1024(KemScheme::MlKem1024, "ML-KEM-1024", 3)
+    )]
     #[cfg_attr(feature = "hqc", case::hqc128(KemScheme::Hqc128, "HQC-128", 6))]
     #[cfg_attr(feature = "hqc", case::hqc192(KemScheme::Hqc192, "HQC-192", 7))]
     #[cfg_attr(feature = "hqc", case::hqc256(KemScheme::Hqc256, "HQC-256", 8))]
