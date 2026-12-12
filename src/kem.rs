@@ -391,7 +391,14 @@ impl KemScheme {
                 use ml_kem::KeyExport;
                 with_ml_kem_params!(*self, |P| {
                     let (dk, ek) = <P as ml_kem::Kem>::generate_keypair();
-                    Ok(self.pack_keypair(ek.to_bytes().to_vec(), dk.to_bytes().to_vec()))
+                    // The decapsulation key wipes itself on drop, but the copy of
+                    // its seed that `to_bytes` returns does not, so wipe it after use.
+                    #[cfg_attr(not(feature = "zeroize"), allow(unused_mut))]
+                    let mut seed = dk.to_bytes();
+                    let dk_bytes = seed.to_vec();
+                    #[cfg(feature = "zeroize")]
+                    zeroize::Zeroize::zeroize(&mut seed);
+                    Ok(self.pack_keypair(ek.to_bytes().to_vec(), dk_bytes))
                 })
             }
             #[cfg(feature = "hqc")]
