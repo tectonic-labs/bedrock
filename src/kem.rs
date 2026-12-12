@@ -441,7 +441,14 @@ impl KemScheme {
                     let mut seed = ml_kem::Seed::try_from(seed)
                         .map_err(|_| Error::InvalidSeedLength(seed.len()))?;
                     let (dk, ek) = <P as ml_kem::FromSeed>::from_seed(&seed);
-                    let (ek, dk) = (ek.to_bytes().to_vec(), dk.to_bytes().to_vec());
+                    let ek = ek.to_bytes().to_vec();
+                    // The decapsulation key wipes itself on drop, but the copy of
+                    // its seed that `to_bytes` returns does not, so wipe it after use.
+                    #[cfg_attr(not(feature = "zeroize"), allow(unused_mut))]
+                    let mut dk_seed = dk.to_bytes();
+                    let dk = dk_seed.to_vec();
+                    #[cfg(feature = "zeroize")]
+                    zeroize::Zeroize::zeroize(&mut dk_seed);
                     #[cfg(feature = "zeroize")]
                     zeroize::Zeroize::zeroize(&mut seed);
                     Ok(self.pack_keypair(ek, dk))
