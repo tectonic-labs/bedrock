@@ -25,7 +25,7 @@
 //! let suite = HpkeCiphersuite::MLS_192_MLKEM768_AES256GCM_SHA384;
 //!
 //! // MLS derives its HPKE key pairs from path secrets.
-//! let (pk_r, sk_r) = suite.kem.derive_key_pair(&[0x42; 32])?;
+//! let (pk_r, sk_r) = suite.kem.derive_key_pair(&[0x42; 64])?;
 //!
 //! // Single-shot seal and open.
 //! let sealed = suite.seal(&pk_r, b"info", b"aad", b"secret message")?;
@@ -49,14 +49,16 @@
 //! ```
 
 use core::fmt;
+use core::ops::Deref;
 
 use ml_kem::{Decapsulate, Encapsulate, FromSeed, KeyExport, KeyInit, TryKeyInit};
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
-use thiserror::Error as ThisError;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::Error;
-use crate::kem::{KemDecapsulationKey, KemEncapsulationKey, KemScheme};
+use crate::kem::{
+    KemCiphertext, KemDecapsulationKey, KemEncapsulationKey, KemScheme, KemSharedSecret,
+};
 use crate::symmetric::{
     AEAD_TAG_LEN, AeadAlgorithm, AeadNonce, AuthenticationTag, HkdfSha384, HmacSha384Key,
     SymmetricError,
@@ -79,43 +81,8 @@ macro_rules! with_ml_kem_params {
     }};
 }
 
-/// Errors returned by HPKE operations.
-#[derive(Debug, ThisError)]
-#[non_exhaustive]
-pub enum HpkeError {
-    /// The KEM rejected a key or an encapsulated key, or a key belongs to a
-    /// different scheme than the ciphersuite.
-    #[error(transparent)]
-    Kem(#[from] Error),
-    /// A symmetric operation failed, or a ciphertext failed authentication.
-    #[error(transparent)]
-    Symmetric(#[from] SymmetricError),
-    /// No supported KEM of draft-ietf-hpke-pq has this registry identifier.
-    #[error("unsupported HPKE KEM identifier: 0x{0:04x}")]
-    UnsupportedKem(u16),
-    /// No supported KDF of RFC 9180 has this registry identifier.
-    #[error("unsupported HPKE KDF identifier: 0x{0:04x}")]
-    UnsupportedKdf(u16),
-    /// No supported AEAD of RFC 9180 has this registry identifier.
-    #[error("unsupported HPKE AEAD identifier: 0x{0:04x}")]
-    UnsupportedAead(u16),
-    /// The encapsulated key does not have the length of the ciphersuite's KEM.
-    #[error("invalid encapsulated key length: expected {expected} bytes, got {actual}")]
-    EncapsulatedKeyLength {
-        /// Length in bytes of an encapsulated key of the ciphersuite's KEM.
-        expected: usize,
-        /// Length in bytes of the supplied encapsulated key.
-        actual: usize,
-    },
-    /// The ciphertext is too short to hold an authentication tag, or, for
-    /// single-shot decryption, also the encapsulated key.
-    #[error("ciphertext is too short")]
-    CiphertextTooShort,
-    /// The sequence number has reached its largest value, so no nonce can be
-    /// derived without reusing one.
-    #[error("HPKE sequence number exhausted")]
-    SequenceNumberExhausted,
-}
+mod error;
+pub use error::HpkeError;
 
 /// A KEM algorithm, with the registry identifiers of draft-ietf-hpke-pq.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -157,6 +124,11 @@ impl HpkeKem {
         }
     }
 
+    /// Returns the length in bytes of the private key, the seed (`Nsk`).
+    pub const fn private_key_len(self) -> usize {
+        ML_KEM_SEED_LEN
+    }
+
     /// Returns the scheme of the KEM module for this KEM.
     pub const fn kem_scheme(self) -> KemScheme {
         match self {
@@ -171,13 +143,24 @@ impl HpkeKem {
     /// The returned pair holds the public key, the encapsulation key, and the
     /// private key, the 64-byte seed from which ML-KEM expands the key pair.
     ///
+    /// The input keying material must have at least [`Self::private_key_len`]
+    /// bytes, the minimum that RFC 9180 names for `ikm`.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the KEM rejects the derived key pair.
+    /// Returns [`HpkeError::IkmTooShort`] if `ikm` is shorter, and an error if
+    /// the KEM rejects the derived key pair.
     pub fn derive_key_pair(
         self,
         ikm: &[u8],
     ) -> Result<(KemEncapsulationKey, KemDecapsulationKey), HpkeError> {
+        if ikm.len() < ML_KEM_SEED_LEN {
+            return Err(HpkeError::IkmTooShort {
+                minimum: ML_KEM_SEED_LEN,
+                actual: ikm.len(),
+            });
+        }
+
         // dk = SHAKE256.LabeledDerive(ikm, "DeriveKeyPair", "", Nsk). The input
         // is `ikm || "HPKE-v1" || suite_id || I2OSP(len(label), 2) || label ||
         // I2OSP(L, 2) || context`, with the suite id of the KEM alone.
@@ -196,8 +179,8 @@ impl HpkeKem {
         let scheme = self.kem_scheme();
         // The seed is a plain array that is not wiped on drop, so this wipes it
         // after its last use. The shared secrets of `encap` and `decap` likewise.
-        let mut seed =
-            ml_kem::Seed::try_from(dk.as_slice()).map_err(|_| ml_kem_error("an invalid seed"))?;
+        let mut seed = ml_kem::Seed::try_from(dk.as_slice())
+            .map_err(|_| HpkeError::from("an invalid seed"))?;
         let ek = with_ml_kem_params!(self, |P| {
             let (_, ek) = <P as FromSeed>::from_seed(&seed);
             ek.to_bytes().to_vec()
@@ -210,48 +193,50 @@ impl HpkeKem {
     }
 
     /// Encapsulates a shared secret to `pk_r` and returns the shared secret
-    /// with the encapsulated key `enc`.
-    fn encap(self, pk_r: &KemEncapsulationKey) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), HpkeError> {
+    /// with the ciphertext `enc` that carries it.
+    fn encap(
+        self,
+        pk_r: &KemEncapsulationKey,
+    ) -> Result<(KemSharedSecret, KemCiphertext), HpkeError> {
+        let scheme = self.kem_scheme();
         with_ml_kem_params!(self, |P| {
             let ek = ml_kem::EncapsulationKey::<P>::new_from_slice(pk_r.as_ref())
-                .map_err(|_| ml_kem_error("an invalid encapsulation key"))?;
+                .map_err(|_| HpkeError::from("an invalid encapsulation key"))?;
             let (ct, mut ss) = ek.encapsulate();
-            let shared_secret = Zeroizing::new(ss.to_vec());
+            let bytes = Zeroizing::new(ss.to_vec());
             ss.zeroize();
-            Ok((shared_secret, ct.to_vec()))
+            Ok((
+                KemSharedSecret::from_raw_bytes(scheme, bytes.as_slice())?,
+                KemCiphertext::from_raw_bytes(scheme, ct.as_slice())?,
+            ))
         })
     }
 
-    /// Decapsulates the encapsulated key `enc` with `sk_r` and returns the
-    /// shared secret.
+    /// Decapsulates the ciphertext `enc` with `sk_r` and returns the shared
+    /// secret.
     fn decap(
         self,
-        enc: &[u8],
+        ctxt: &KemCiphertext,
         sk_r: &KemDecapsulationKey,
-    ) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
+    ) -> Result<KemSharedSecret, HpkeError> {
+        let scheme = self.kem_scheme();
         with_ml_kem_params!(self, |P| {
             let dk = ml_kem::DecapsulationKey::<P>::new_from_slice(sk_r.as_ref())
-                .map_err(|_| ml_kem_error("an invalid decapsulation key"))?;
+                .map_err(|_| HpkeError::from("an invalid decapsulation key"))?;
             let mut ss = dk
-                .decapsulate_slice(enc)
-                .map_err(|_| ml_kem_error("an invalid ciphertext"))?;
-            let shared_secret = Zeroizing::new(ss.to_vec());
+                .decapsulate_slice(ctxt.as_ref())
+                .map_err(|_| HpkeError::from("an invalid ciphertext"))?;
+            let bytes = Zeroizing::new(ss.to_vec());
             ss.zeroize();
-            Ok(shared_secret)
+            Ok(KemSharedSecret::from_raw_bytes(scheme, bytes.as_slice())?)
         })
     }
 }
 
-/// Length in bytes of an ML-KEM seed, which is the private key of draft-ietf-hpke-pq.
 const ML_KEM_SEED_LEN: usize = 64;
 
 /// Length in bytes of an HPKE nonce (`Nn`), the same for every AEAD of RFC 9180.
 const NONCE_LEN: usize = 12;
-
-/// Wraps an ML-KEM backend failure in the error of the KEM module.
-fn ml_kem_error(message: &'static str) -> HpkeError {
-    Error::MlKemError(message.to_string()).into()
-}
 
 /// Computes SHAKE256 of `input` and reads `output.len()` bytes of it.
 fn shake256(input: &[u8], output: &mut [u8]) {
@@ -335,6 +320,8 @@ impl HpkeKdf {
 /// An AEAD algorithm, with the registry identifiers of RFC 9180.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HpkeAead {
+    /// AES-128-GCM.
+    Aes128Gcm,
     /// AES-256-GCM.
     #[default]
     Aes256Gcm,
@@ -348,6 +335,7 @@ impl HpkeAead {
     /// Returns [`HpkeError::UnsupportedAead`] if no supported AEAD has this identifier.
     pub fn from_id(id: u16) -> Result<Self, HpkeError> {
         match id {
+            0x0001 => Ok(Self::Aes128Gcm),
             0x0002 => Ok(Self::Aes256Gcm),
             _ => Err(HpkeError::UnsupportedAead(id)),
         }
@@ -356,6 +344,7 @@ impl HpkeAead {
     /// Returns the registry identifier.
     pub const fn id(self) -> u16 {
         match self {
+            Self::Aes128Gcm => 0x0001,
             Self::Aes256Gcm => 0x0002,
         }
     }
@@ -363,6 +352,7 @@ impl HpkeAead {
     /// Returns the key length in bytes (`Nk`).
     pub const fn key_len(self) -> usize {
         match self {
+            Self::Aes128Gcm => AeadAlgorithm::Aes128Gcm.key_len(),
             Self::Aes256Gcm => AeadAlgorithm::Aes256Gcm.key_len(),
         }
     }
@@ -370,6 +360,7 @@ impl HpkeAead {
     /// Returns the AEAD of the symmetric module.
     const fn algorithm(self) -> AeadAlgorithm {
         match self {
+            Self::Aes128Gcm => AeadAlgorithm::Aes128Gcm,
             Self::Aes256Gcm => AeadAlgorithm::Aes256Gcm,
         }
     }
@@ -443,10 +434,10 @@ impl HpkeCiphersuite {
     /// Returns an error if `pk_r` belongs to another KEM than this ciphersuite
     /// or is rejected by the KEM.
     pub fn setup_base_s(
-        self,
+        &self,
         pk_r: &KemEncapsulationKey,
         info: &[u8],
-    ) -> Result<(Vec<u8>, HpkeSenderContext), HpkeError> {
+    ) -> Result<(KemCiphertext, HpkeSenderContext), HpkeError> {
         self.ensure_scheme(pk_r.scheme())?;
         let (shared_secret, enc) = self.kem.encap(pk_r)?;
         let context = self.key_schedule(&shared_secret, info)?;
@@ -454,27 +445,22 @@ impl HpkeCiphersuite {
     }
 
     /// Creates a receiver context, as `SetupBaseR`, which decrypts and exports:
-    /// decapsulates the encapsulated key `enc` with `sk_r`.
+    /// decapsulates the ciphertext `enc` with `sk_r`. The receiver builds `enc`
+    /// from the bytes of the sender with [`KemCiphertext::from_raw_bytes`] and
+    /// the KEM of the ciphersuite, which checks its length.
     ///
     /// # Errors
     ///
-    /// Returns an error if `sk_r` belongs to another KEM than this ciphersuite,
-    /// if `enc` does not have the length of an encapsulated key of the KEM, or
-    /// if the KEM rejects `sk_r` or `enc`.
+    /// Returns an error if `sk_r` or `enc` belongs to another KEM than this
+    /// ciphersuite, or if the KEM rejects `sk_r` or `enc`.
     pub fn setup_base_r(
-        self,
-        enc: &[u8],
+        &self,
+        enc: &KemCiphertext,
         sk_r: &KemDecapsulationKey,
         info: &[u8],
     ) -> Result<HpkeReceiverContext, HpkeError> {
         self.ensure_scheme(sk_r.scheme())?;
-        let expected = self.kem.encapsulated_key_len();
-        if enc.len() != expected {
-            return Err(HpkeError::EncapsulatedKeyLength {
-                expected,
-                actual: enc.len(),
-            });
-        }
+        self.ensure_scheme(enc.scheme())?;
         let shared_secret = self.kem.decap(enc, sk_r)?;
         Ok(HpkeReceiverContext(
             self.key_schedule(&shared_secret, info)?,
@@ -483,20 +469,22 @@ impl HpkeCiphersuite {
 
     /// Encrypts `plaintext` to `pk_r` in one shot, as `Seal`, and returns
     /// `enc || ciphertext`: the encapsulated key, then the ciphertext with the
-    /// authentication tag appended.
+    /// authentication tag appended. The same ciphersuite can seal any number
+    /// of messages.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`Self::setup_base_s`] and
     /// [`HpkeSenderContext::seal`].
     pub fn seal(
-        self,
+        &self,
         pk_r: &KemEncapsulationKey,
         info: &[u8],
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, HpkeError> {
-        let (mut sealed, mut context) = self.setup_base_s(pk_r, info)?;
+        let (enc, mut context) = self.setup_base_s(pk_r, info)?;
+        let mut sealed = enc.to_raw_bytes();
         sealed.extend_from_slice(&context.seal(aad, plaintext)?);
         Ok(sealed)
     }
@@ -507,9 +495,10 @@ impl HpkeCiphersuite {
     ///
     /// Returns an error if `sealed` is too short to hold the encapsulated key
     /// and the authentication tag, and otherwise the errors of
-    /// [`Self::setup_base_r`] and [`HpkeReceiverContext::open`].
+    /// [`Self::setup_base_r`] and [`HpkeReceiverContext::open`]. The same
+    /// ciphersuite can open any number of messages.
     pub fn open(
-        self,
+        &self,
         sk_r: &KemDecapsulationKey,
         info: &[u8],
         aad: &[u8],
@@ -520,7 +509,8 @@ impl HpkeCiphersuite {
             return Err(HpkeError::CiphertextTooShort);
         }
         let (enc, ciphertext) = sealed.split_at(enc_len);
-        let mut context = self.setup_base_r(enc, sk_r, info)?;
+        let enc = KemCiphertext::from_raw_bytes(self.kem.kem_scheme(), enc)?;
+        let mut context = self.setup_base_r(&enc, sk_r, info)?;
         context.open(aad, ciphertext)
     }
 
@@ -539,7 +529,11 @@ impl HpkeCiphersuite {
     }
 
     /// Runs the RFC 9180 key schedule for base mode and returns the context.
-    fn key_schedule(self, shared_secret: &[u8], info: &[u8]) -> Result<Context, HpkeError> {
+    fn key_schedule(
+        &self,
+        shared_secret: &KemSharedSecret,
+        info: &[u8],
+    ) -> Result<Context, HpkeError> {
         let (kdf, ids) = (self.kdf, self.registry_ids());
         let psk_id_hash = kdf.labeled_extract(&ids, b"", b"psk_id_hash", b"");
         let info_hash = kdf.labeled_extract(&ids, b"", b"info_hash", info);
@@ -551,7 +545,7 @@ impl HpkeCiphersuite {
 
         // The shared secret is the salt that extracts the secret of the three
         // expands: the key (Nk), the base nonce (Nn) and the exporter secret (Nh).
-        let secret = kdf.labeled_extract(&ids, shared_secret, b"secret", b"");
+        let secret = kdf.labeled_extract(&ids, shared_secret.as_ref(), b"secret", b"");
         let mut key = vec![0u8; self.aead.key_len()];
         let mut base_nonce = [0u8; NONCE_LEN];
         let mut exporter_secret = vec![0u8; secret.len()];
@@ -564,21 +558,43 @@ impl HpkeCiphersuite {
         }
 
         Ok(Context {
-            suite: self,
-            key: Zeroizing::new(key),
+            suite: *self,
+            key: AeadKey(Zeroizing::new(key)),
             base_nonce: AeadNonce::from(base_nonce),
-            exporter_secret: Zeroizing::new(exporter_secret),
+            exporter_secret: ExporterSecret(Zeroizing::new(exporter_secret)),
             seq: 0,
         })
+    }
+}
+
+/// The AEAD key of a context, zeroized on drop.
+struct AeadKey(Zeroizing<Vec<u8>>);
+
+impl Deref for AeadKey {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// The exporter secret of a context, zeroized on drop.
+struct ExporterSecret(Zeroizing<Vec<u8>>);
+
+impl Deref for ExporterSecret {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
     }
 }
 
 /// The state shared by the two ends of an HPKE setup.
 struct Context {
     suite: HpkeCiphersuite,
-    key: Zeroizing<Vec<u8>>,
+    key: AeadKey,
     base_nonce: AeadNonce,
-    exporter_secret: Zeroizing<Vec<u8>>,
+    exporter_secret: ExporterSecret,
     seq: u64,
 }
 
@@ -589,7 +605,7 @@ impl Context {
         let nonce = self.nonce()?;
         let mut ciphertext = plaintext.to_vec();
         let tag = self.suite.aead.algorithm().encrypt_in_place_detached(
-            self.key.as_ref(),
+            &self.key,
             nonce,
             aad,
             &mut ciphertext,
@@ -608,7 +624,7 @@ impl Context {
         let nonce = self.nonce()?;
         let mut plaintext = ciphertext.to_vec();
         self.suite.aead.algorithm().decrypt_in_place_detached(
-            self.key.as_ref(),
+            &self.key,
             nonce,
             aad,
             &mut plaintext,
@@ -627,7 +643,7 @@ impl Context {
         let mut exported = vec![0u8; length];
         self.suite.kdf.labeled_expand(
             &self.suite.registry_ids(),
-            self.exporter_secret.as_ref(),
+            &self.exporter_secret,
             b"sec",
             exporter_context,
             &mut exported,
@@ -775,6 +791,11 @@ mod tests {
         ct: String,
     }
 
+    /// A shared secret for a context, as the KEM would return it.
+    fn shared_secret() -> KemSharedSecret {
+        KemSharedSecret::from_raw_bytes(KemScheme::MlKem768, &[0x42; 32]).unwrap()
+    }
+
     fn draft_vectors() -> Vec<KemVector> {
         serde_json::from_str(include_str!("../tests/data/hpke-pq-draft-05-ml-kem.json")).unwrap()
     }
@@ -800,11 +821,12 @@ mod tests {
             let (_, sk_r) = kem
                 .derive_key_pair(&hex::decode(&vector.ikm_r).unwrap())
                 .unwrap();
-            let shared_secret = kem
-                .decap(&hex::decode(&vector.enc).unwrap(), &sk_r)
-                .unwrap();
+            let ctxt =
+                KemCiphertext::from_raw_bytes(kem.kem_scheme(), &hex::decode(&vector.enc).unwrap())
+                    .unwrap();
+            let shared_secret = kem.decap(&ctxt, &sk_r).unwrap();
             assert_eq!(
-                shared_secret.as_slice(),
+                shared_secret.as_ref(),
                 hex::decode(&vector.shared_secret).unwrap()
             );
         }
@@ -849,9 +871,12 @@ mod tests {
         let (_, sk_r) = HpkeKem::MlKem1024
             .derive_key_pair(&hex::decode(&vector.ikm_r).unwrap())
             .unwrap();
-        let shared_secret = HpkeKem::MlKem1024
-            .decap(&hex::decode(&vector.enc).unwrap(), &sk_r)
-            .unwrap();
+        let ctxt = KemCiphertext::from_raw_bytes(
+            HpkeKem::MlKem1024.kem_scheme(),
+            &hex::decode(&vector.enc).unwrap(),
+        )
+        .unwrap();
+        let shared_secret = HpkeKem::MlKem1024.decap(&ctxt, &sk_r).unwrap();
         let mut context = suite
             .key_schedule(&shared_secret, &hex::decode(&vector.info).unwrap())
             .unwrap();
@@ -873,7 +898,7 @@ mod tests {
             HpkeCiphersuite::MLS_192_MLKEM768_AES256GCM_SHA384,
             HpkeCiphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384,
         ] {
-            let mut context = suite.key_schedule(&[0x42; 32], b"info").unwrap();
+            let mut context = suite.key_schedule(&shared_secret(), b"info").unwrap();
             context.seq = 1;
             let ciphertext = context.seal(b"aad", b"plaintext").unwrap();
 
@@ -882,7 +907,7 @@ mod tests {
             let mut expected = b"plaintext".to_vec();
             let tag = AeadAlgorithm::Aes256Gcm
                 .encrypt_in_place_detached(
-                    context.key.as_ref(),
+                    &context.key,
                     AeadNonce::from(nonce),
                     b"aad",
                     &mut expected,
@@ -897,7 +922,7 @@ mod tests {
     #[test]
     fn exhausted_sequence_number_is_an_error() {
         let suite = HpkeCiphersuite::MLS_192_MLKEM768_AES256GCM_SHA384;
-        let mut context = suite.key_schedule(&[0x42; 32], b"").unwrap();
+        let mut context = suite.key_schedule(&shared_secret(), b"").unwrap();
         context.seq = u64::MAX;
         assert!(matches!(
             context.seal(b"", b""),
@@ -912,8 +937,8 @@ mod tests {
     #[test]
     fn failed_open_keeps_the_sequence_number() {
         let suite = HpkeCiphersuite::MLS_192_MLKEM768_AES256GCM_SHA384;
-        let mut context = suite.key_schedule(&[0x42; 32], b"").unwrap();
-        let mut sender = suite.key_schedule(&[0x42; 32], b"").unwrap();
+        let mut context = suite.key_schedule(&shared_secret(), b"").unwrap();
+        let mut sender = suite.key_schedule(&shared_secret(), b"").unwrap();
 
         // A tampered ciphertext of sequence number 0 fails and does not advance.
         let mut ciphertext = sender.seal(b"aad", b"plaintext").unwrap();
@@ -936,7 +961,7 @@ mod tests {
         assert_eq!(context.seq, 0);
 
         // The ciphertexts of sequence numbers 0, 1 and 2 then open, in order.
-        let mut sender = suite.key_schedule(&[0x42; 32], b"").unwrap();
+        let mut sender = suite.key_schedule(&shared_secret(), b"").unwrap();
         let plaintexts = [b"plaintext".as_slice(), b"second", b"third"];
         let ciphertexts = plaintexts.map(|plaintext| sender.seal(b"aad", plaintext).unwrap());
         for (plaintext, ciphertext) in plaintexts.iter().zip(&ciphertexts) {
@@ -948,7 +973,7 @@ mod tests {
     #[test]
     fn export_is_bounded_by_255_blocks() {
         let suite = HpkeCiphersuite::MLS_192_MLKEM768_AES256GCM_SHA384;
-        let context = suite.key_schedule(&[0x42; 32], b"").unwrap();
+        let context = suite.key_schedule(&shared_secret(), b"").unwrap();
         assert_eq!(context.export(b"", 255 * 48).unwrap().len(), 255 * 48);
         assert!(matches!(
             context.export(b"", 255 * 48 + 1),
@@ -957,9 +982,21 @@ mod tests {
     }
 
     #[test]
+    fn short_input_keying_material_is_rejected() {
+        assert!(matches!(
+            HpkeKem::MlKem768.derive_key_pair(&[0x42; 63]),
+            Err(HpkeError::IkmTooShort {
+                minimum: 64,
+                actual: 63
+            })
+        ));
+        assert!(HpkeKem::MlKem768.derive_key_pair(&[0x42; 64]).is_ok());
+    }
+
+    #[test]
     fn debug_does_not_show_key_material() {
         let suite = HpkeCiphersuite::MLS_192_MLKEM768_AES256GCM_SHA384;
-        let (pk_r, sk_r) = HpkeKem::MlKem768.derive_key_pair(&[7; 32]).unwrap();
+        let (pk_r, sk_r) = HpkeKem::MlKem768.derive_key_pair(&[7; 64]).unwrap();
         let (enc, sender) = suite.setup_base_s(&pk_r, b"").unwrap();
         let receiver = suite.setup_base_r(&enc, &sk_r, b"").unwrap();
         let suite = "HpkeCiphersuite { kem: MlKem768, kdf: HkdfSha384, aead: Aes256Gcm }";
@@ -984,7 +1021,7 @@ mod tests {
             .map(|vector| {
                 HpkeKem::from_id(vector.kem_id)
                     .unwrap()
-                    .derive_key_pair(&[7; 32])
+                    .derive_key_pair(&[7; 64])
                     .unwrap()
             })
             .collect();
@@ -994,19 +1031,27 @@ mod tests {
                 suite.setup_base_s(pk_r, b""),
                 Err(HpkeError::Kem(Error::SchemeMismatch { .. }))
             ));
+            // A decapsulation key of the other ML-KEM has the same length, so
+            // only its scheme tells it apart. A ciphertext has the length of
+            // its KEM; its length in bytes is 1088 for ML-KEM-768 and 1568 for ML-KEM-1024.
+            let len = match pk_r.scheme() {
+                KemScheme::MlKem768 => 1088,
+                _ => 1568,
+            };
+            let ctxt = KemCiphertext::from_raw_bytes(pk_r.scheme(), &vec![0; len]).unwrap();
             assert!(matches!(
-                suite.setup_base_r(&[], sk_r, b""),
+                suite.setup_base_r(&ctxt, sk_r, b""),
                 Err(HpkeError::Kem(Error::SchemeMismatch { .. }))
             ));
         }
         let suite = suites[0];
         let (_, sk_r) = &keys[0];
+        // A ciphertext of the other ML-KEM is rejected by its scheme, even with
+        // a key of this ciphersuite.
+        let ctxt = KemCiphertext::from_raw_bytes(KemScheme::MlKem1024, &[0; 1568]).unwrap();
         assert!(matches!(
-            suite.setup_base_r(&[], sk_r, b""),
-            Err(HpkeError::EncapsulatedKeyLength {
-                expected: 1088,
-                actual: 0
-            })
+            suite.setup_base_r(&ctxt, sk_r, b""),
+            Err(HpkeError::Kem(Error::SchemeMismatch { .. }))
         ));
         assert!(matches!(
             suite.open(sk_r, b"", b"", &[0; 1088 + AEAD_TAG_LEN - 1]),
@@ -1020,9 +1065,10 @@ mod tests {
             HpkeKdf::from_id(0x0001),
             Err(HpkeError::UnsupportedKdf(0x0001))
         ));
+        assert_eq!(HpkeAead::from_id(0x0001).unwrap(), HpkeAead::Aes128Gcm);
         assert!(matches!(
-            HpkeAead::from_id(0x0001),
-            Err(HpkeError::UnsupportedAead(0x0001))
+            HpkeAead::from_id(0x0003),
+            Err(HpkeError::UnsupportedAead(0x0003))
         ));
     }
 }

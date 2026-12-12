@@ -23,7 +23,7 @@ McEliece).
 - **XMSS (RFC 8391 / SP 800-208)**: Stateful hash-based signatures
 - **Bird-of-Prey-2**: Hybrid signatures combining Ed25519 with ML-DSA or FN-DSA
 - **HPKE (RFC 9180)**: Hybrid public key encryption with the ML-KEM KEMs of
-  draft-ietf-hpke-pq, HKDF-SHA-384 and AES-256-GCM
+  draft-ietf-hpke-pq, HKDF-SHA-384, AES-128-GCM and AES-256-GCM
 
 ## Supported Algorithms
 
@@ -199,13 +199,14 @@ with other implementations is not claimed.
 Enable it through the `hpke` feature. It provides HPKE base mode as specified in
 RFC 9180, with the ML-KEM KEMs of
 [draft-ietf-hpke-pq](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/) (`DeriveKeyPair`,
-`Encap` and `Decap` for ML-KEM-768 and ML-KEM-1024), HKDF-SHA-384 as the KDF and AES-256-GCM
-as the AEAD. A ciphersuite is one choice of each (`HpkeCiphersuite`), and another KEM can be
+`Encap` and `Decap` for ML-KEM-768 and ML-KEM-1024), HKDF-SHA-384 as the KDF, and AES-128-GCM
+and AES-256-GCM as the AEAD. A ciphersuite is one choice of each (`HpkeCiphersuite`), and another KEM can be
 added without a new API.
 
 The keys are the ML-KEM keys of the `kem` module: a decapsulation key is its 64-byte seed.
 `HpkeKem::derive_key_pair` derives a key pair from an input keying material as the draft
-specifies, which is what MLS needs. The module provides `SetupBaseS` and `SetupBaseR`, `Seal`
+specifies, which is what MLS needs. RFC 9180 says the input should have at least `Nsk`
+bytes, 64 for ML-KEM, and the method returns an error for shorter input. The module provides `SetupBaseS` and `SetupBaseR`, `Seal`
 and `Open` with the sequence-number nonce, single-shot `seal` and `open`, and `Export`. PSK
 and Auth modes are not implemented.
 
@@ -656,8 +657,8 @@ Control which algorithms and operations are enabled:
   SHAKE128-256/SHAKE256-512, BLAKE2s-256/BLAKE2b-512 and BLAKE3-256 primitives.
   This opt-in feature does not enable AEAD, signing or KEM features.
 - `random` - Enable operating-system cryptographic randomness
-- `hpke` - Enable RFC 9180 HPKE with the ML-KEM KEMs of draft-ietf-hpke-pq, HKDF-SHA-384
-  and AES-256-GCM (also enables `ml-kem`, `shake` and `symmetric`)
+- `hpke` - Enable RFC 9180 HPKE with the ML-KEM KEMs of draft-ietf-hpke-pq, HKDF-SHA-384,
+  AES-128-GCM and AES-256-GCM (also enables `ml-kem`, `shake` and `symmetric`)
 - `hhd` - Enable hierarchical deterministic wallet support (default)
 
 ### Incremental hashing (v0.6.0)

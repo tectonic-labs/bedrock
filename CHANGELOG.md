@@ -13,8 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   draft-ietf-hpke-pq: `HpkeCiphersuite` provides `SetupBaseS` and `SetupBaseR`,
   `Seal` and `Open` with the sequence-number nonce, single-shot `seal` and
   `open`, and `Export`. `HpkeKem` selects ML-KEM-768 or ML-KEM-1024 and derives
-  key pairs with `derive_key_pair`, as MLS requires. The KDF is HKDF-SHA-384 and
-  the AEAD is AES-256-GCM, with the identifiers of the RFC 9180 and draft
+  key pairs with `derive_key_pair`, as MLS requires; the input must have at
+  least 64 bytes, as RFC 9180 specifies. The KDF is HKDF-SHA-384 and the AEADs
+  are AES-128-GCM and AES-256-GCM, with the identifiers of the RFC 9180 and draft
   registries. PSK and Auth modes are not implemented. The keys are those of the
   `kem` module. The draft is still a draft: the crate follows
   `draft-ietf-hpke-pq-05`, which its test vectors and OpenMLS 0.10 check, and

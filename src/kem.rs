@@ -437,10 +437,14 @@ impl KemScheme {
             KemScheme::MlKem768 | KemScheme::MlKem1024 => {
                 use ml_kem::KeyExport;
                 with_ml_kem_params!(*self, |P| {
-                    let seed = ml_kem::Seed::try_from(seed)
+                    #[cfg_attr(not(feature = "zeroize"), allow(unused_mut))]
+                    let mut seed = ml_kem::Seed::try_from(seed)
                         .map_err(|_| Error::InvalidSeedLength(seed.len()))?;
                     let (dk, ek) = <P as ml_kem::FromSeed>::from_seed(&seed);
-                    Ok(self.pack_keypair(ek.to_bytes().to_vec(), dk.to_bytes().to_vec()))
+                    let (ek, dk) = (ek.to_bytes().to_vec(), dk.to_bytes().to_vec());
+                    #[cfg(feature = "zeroize")]
+                    zeroize::Zeroize::zeroize(&mut seed);
+                    Ok(self.pack_keypair(ek, dk))
                 })
             }
             #[cfg(feature = "hqc")]
