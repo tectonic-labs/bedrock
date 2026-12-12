@@ -22,20 +22,27 @@ that combination:
 | 1     | ML-KEM-768 | HKDF-SHA-256 | AES-128-GCM | KEM only: `DeriveKeyPair`, `Decap`, `Encap`     |
 | 2     | ML-KEM-1024 | HKDF-SHA-384 | AES-256-GCM | KEM, key schedule, `Seal`, `Open` and `Export` |
 
-Upstream has no vector for ML-KEM-768 with HKDF-SHA-384 and AES-256-GCM. That ciphersuite is
-checked end to end against OpenMLS in `tests/hpke.rs`.
+Upstream has no vector for ML-KEM-768 with HKDF-SHA-384 and AES-256-GCM, and none with
+AES-128-GCM. These ciphersuites are checked end to end against OpenMLS in `tests/hpke.rs`.
 
 # Cross-check vectors from OpenMLS 0.10
 
 File (this directory): `hpke-openmls-0.10.json`. It is not an upstream file: the values were
-produced on 2026-12-11 with `openmls_rust_crypto` 0.7.0-rc.2, the RustCrypto provider of
-OpenMLS 0.10, through the provider's HPKE interface. Each entry holds the name of an MLS
-suite, the input keying material of a derived key pair, and hex values.
+produced on 2026-12-11 and 2026-12-12 with `openmls_rust_crypto` 0.7.0-rc.2, the RustCrypto
+provider of OpenMLS 0.10, through the provider's HPKE interface. Each entry holds a name, the
+registry identifiers of the KEM, the KDF and the AEAD, the input keying material of a derived
+key pair, and hex values.
 
-| Suite of MLS                                 | HPKE ciphersuite                         |
-| --------------------------------------------- | ---------------------------------------- |
-| `MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65`   | ML-KEM-768, HKDF-SHA-384, AES-256-GCM    |
-| `MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87` | ML-KEM-1024, HKDF-SHA-384, AES-256-GCM   |
+| `suite` in the file                                 | KEM         | KDF          | AEAD        |
+| --------------------------------------------------- | ----------- | ------------ | ----------- |
+| `MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65`          | ML-KEM-768  | HKDF-SHA-384 | AES-256-GCM |
+| `MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87`        | ML-KEM-1024 | HKDF-SHA-384 | AES-256-GCM |
+| `ML-KEM-768, HKDF-SHA-384, AES-128-GCM`              | ML-KEM-768  | HKDF-SHA-384 | AES-128-GCM |
+| `ML-KEM-1024, HKDF-SHA-384, AES-128-GCM`             | ML-KEM-1024 | HKDF-SHA-384 | AES-128-GCM |
+
+The first two are the post-quantum suites of MLS. The other two are no MLS suite: the provider
+is run with the HPKE configuration directly, which is the only check of AES-128-GCM, since the
+draft has no vector that pairs it with a KDF of this crate.
 
 Fields of an entry:
 
@@ -50,6 +57,6 @@ Fields of an entry:
 
 `tests/hpke.rs` derives the key pair, opens the ciphertext, reproduces the export from the
 receiver side and seals with the same key pair. Before the values were pinned, both
-implementations were also run against each other in both directions, for both suites: a
-seal of one opened with the other, and the exported secrets agreed. OpenMLS is not a
-dev-dependency of the crate.
+implementations were also run against each other in both directions, for every entry: a seal
+of one opened with the other, and the exported secrets agreed. OpenMLS is not a dev-dependency
+of the crate.

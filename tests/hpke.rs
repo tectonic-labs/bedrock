@@ -16,15 +16,15 @@
 //!    its ML-KEM-768 vector checks the KEM alone (see `data/hpke-pq-README.md`
 //!    and the tests of the `hpke` module).
 //! 2. **OpenMLS 0.10.** Its RustCrypto provider seals and exports with the two
-//!    MLS suites that use these ciphersuites; the expected values here were
-//!    produced by that provider. The ML-KEM-768 suite, which the draft does not
+//!    MLS suites that use these ciphersuites, and with the same two KEMs paired
+//!    with AES-128-GCM; the expected values here were produced by that provider. The ML-KEM-768 suite, which the draft does not
 //!    cover with this KDF and AEAD, is checked end to end this way.
 
 #![cfg(feature = "hpke")]
 
 use serde::Deserialize;
 use tectonic_bedrock::hpke::{HpkeAead, HpkeCiphersuite, HpkeKdf, HpkeKem};
-use tectonic_bedrock::kem::{KemDecapsulationKey, KemEncapsulationKey};
+use tectonic_bedrock::kem::{KemCiphertext, KemDecapsulationKey, KemEncapsulationKey};
 
 /// Decode a hex field of a vector.
 fn hex_field(value: &str) -> Vec<u8> {
@@ -111,7 +111,8 @@ fn draft_vector_ml_kem_1024_hkdf_sha384_aes_256_gcm() {
         &vector.pk_rm,
         &vector.sk_rm,
     );
-    let enc = hex_field(&vector.enc);
+    let enc = KemCiphertext::from_raw_bytes(suite.kem.kem_scheme(), &hex_field(&vector.enc))
+        .expect("the encapsulated key has the length of the KEM");
 
     // The receiver opens every encryption of the vector back and exports the
     // secrets.
@@ -142,7 +143,7 @@ fn draft_vector_ml_kem_1024_hkdf_sha384_aes_256_gcm() {
         b"single shot"
     );
     let (_, sk_other) = HpkeKem::MlKem1024
-        .derive_key_pair(b"another ikm")
+        .derive_key_pair(&[0x99; 64])
         .expect("another ikm derives a key pair");
     assert!(suite.open(&sk_other, &info, b"", &sealed).is_err());
 }
@@ -177,7 +178,12 @@ fn draft_vector_ml_kem_768_kem() {
         ..HpkeCiphersuite::default()
     };
     suite
-        .setup_base_r(&hex_field(&vector.enc), &sk_r, &hex_field(&vector.info))
+        .setup_base_r(
+            &KemCiphertext::from_raw_bytes(suite.kem.kem_scheme(), &hex_field(&vector.enc))
+                .expect("the encapsulated key has the length of the KEM"),
+            &sk_r,
+            &hex_field(&vector.info),
+        )
         .expect("the encapsulated key decapsulates");
 }
 
@@ -185,8 +191,12 @@ fn draft_vector_ml_kem_768_kem() {
 /// hpke-openmls-0.10.json`). The fields are hex.
 #[derive(Debug, Deserialize)]
 struct OpenMlsVector {
-    /// The MLS suite that uses the ciphersuite.
+    /// The MLS suite that uses the ciphersuite, or the ciphersuite itself.
     suite: String,
+    /// The registry identifiers of the KEM, the KDF and the AEAD.
+    kem: u16,
+    kdf: u16,
+    aead: u16,
     ikm: String,
     pk: String,
     sk: String,
@@ -212,21 +222,11 @@ fn open_mls_vectors() -> Vec<OpenMlsVector> {
 /// Checks one OpenMLS vector: the derived key pair, a single-shot seal that the
 /// receiver opens, and an export of the sender that the receiver reproduces.
 fn check_open_mls_vector(vector: &OpenMlsVector) {
-    // The name of the MLS suite names the ML-KEM of its ciphersuite.
-    let kem = if vector.suite.contains("MLKEM768") {
-        HpkeKem::MlKem768
-    } else if vector.suite.contains("MLKEM1024") {
-        HpkeKem::MlKem1024
-    } else {
-        panic!(
-            "{} uses a KEM that the HPKE module does not provide",
-            vector.suite
-        )
-    };
+    let kem = HpkeKem::from_id(vector.kem).expect("a supported KEM");
     let suite = HpkeCiphersuite {
         kem,
-        kdf: HpkeKdf::HkdfSha384,
-        aead: HpkeAead::Aes256Gcm,
+        kdf: HpkeKdf::from_id(vector.kdf).expect("a supported KDF"),
+        aead: HpkeAead::from_id(vector.aead).expect("a supported AEAD"),
     };
     let (pk_r, sk_r) = key_pair(kem, &hex_field(&vector.ikm), &vector.pk, &vector.sk);
 
@@ -243,7 +243,12 @@ fn check_open_mls_vector(vector: &OpenMlsVector) {
     // schedule, so a matching export shows that the receiver ran the schedule
     // of OpenMLS on the same shared secret.
     let context = suite
-        .setup_base_r(&hex_field(&vector.export_enc), &sk_r, INFO)
+        .setup_base_r(
+            &KemCiphertext::from_raw_bytes(suite.kem.kem_scheme(), &hex_field(&vector.export_enc))
+                .expect("the OpenMLS encapsulated key has the length of the KEM"),
+            &sk_r,
+            INFO,
+        )
         .expect("the OpenMLS encapsulated key decapsulates");
     assert_eq!(
         context
@@ -263,7 +268,18 @@ fn check_open_mls_vector(vector: &OpenMlsVector) {
 #[test]
 fn open_mls_0_10_mls_suites() {
     let vectors = open_mls_vectors();
-    assert_eq!(vectors.len(), 2, "one vector per MLS suite");
+    assert_eq!(
+        vectors.len(),
+        4,
+        "two MLS suites and two AES-128-GCM ciphersuites"
+    );
+
+    for name in [
+        "MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65",
+        "MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87",
+    ] {
+        assert!(vectors.iter().any(|vector| vector.suite == name), "{name}");
+    }
 
     for vector in &vectors {
         eprintln!("checking {}", vector.suite);
