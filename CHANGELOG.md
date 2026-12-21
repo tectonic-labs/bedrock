@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## v0.11.0
+
+### Fixed
+
+- The seed copy that ML-KEM key pair generation and `keypair_from_seed` leave on the
+  stack is wiped after its last use when the `zeroize` feature is enabled. The
+  decapsulation key already wiped itself on drop, but the copy of its seed that
+  `to_bytes` returns did not.
+
 ### Added
 
 - An `hpke` feature with RFC 9180 HPKE in base mode, using the ML-KEM KEMs of
