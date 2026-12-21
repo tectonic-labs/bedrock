@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## v0.11.0
+
 ### Added
 
 - An `hpke` feature with RFC 9180 HPKE in base mode, using the ML-KEM KEMs of
